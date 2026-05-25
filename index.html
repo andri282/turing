@@ -33,8 +33,9 @@
             display: block;
             margin-bottom: 5px;
             font-weight: bold;
+            font-size: 14px;
         }
-        .form-group input, .form-group select {
+        .form-group input {
             width: 100%;
             padding: 8px;
             box-sizing: border-box;
@@ -50,21 +51,28 @@
             border-radius: 4px;
             cursor: pointer;
             font-size: 16px;
+            font-weight: bold;
+            margin-top: 10px;
         }
         button:hover {
             background: #0056b3;
         }
         #results {
             margin-top: 20px;
-            padding: 10px;
+            padding: 15px;
             background: #e9ecef;
             border-radius: 4px;
             display: none;
         }
+        #results h3 {
+            margin-top: 0;
+            font-size: 16px;
+        }
         .warning {
-            color: red;
+            color: #d9534f;
             font-weight: bold;
-            margin-top: 10px;
+            margin-top: 15px;
+            font-size: 14px;
         }
     </style>
 </head>
@@ -74,13 +82,13 @@
         <h2>EV Route Planner</h2>
         
         <div class="form-group">
-            <label>Koordinat Mulai (Lng, Lat)</label>
-            <input type="text" id="startCoord" value="110.82, -7.56" placeholder="Contoh: 110.82, -7.56">
+            <label>Lokasi Mulai</label>
+            <input type="text" id="startLocation" value="Kartasura" placeholder="Contoh: Kartasura">
         </div>
         
         <div class="form-group">
-            <label>Koordinat Tujuan (Lng, Lat)</label>
-            <input type="text" id="endCoord" value="109.91, -7.21" placeholder="Contoh: 109.91, -7.21">
+            <label>Lokasi Tujuan</label>
+            <input type="text" id="endLocation" value="Dieng" placeholder="Contoh: Dieng">
         </div>
 
         <div class="form-group">
@@ -104,7 +112,7 @@
             <h3>Estimasi Perjalanan</h3>
             <p>Jarak: <span id="resDistance">-</span> km</p>
             <p>Waktu Tempuh: <span id="resDuration">-</span></p>
-            <p>Sisa Baterai di Tujuan: <span id="resEndSoc">-</span>%</p>
+            <p>Sisa Baterai di Tujuan: <strong><span id="resEndSoc">-</span>%</strong></p>
             <div id="warningBox" class="warning"></div>
         </div>
     </div>
@@ -113,92 +121,143 @@
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script>
-        // KONTROL KONFIGURASI API (Ganti dengan token & url lo sendiri)
+        // ==========================================
+        // KONTROL KONFIGURASI API
+        // ==========================================
+        // Masukkan API Key OpenRouteService lo di sini (yang diawali 'ey...')
         const ORS_API_KEY = 'eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjExYzE0OGU5ZGNjNTQ2ZTI4NDE4YjAyYTc1ZjI4ZDc5IiwiaCI6Im11cm11cjY0In0=';
         const GAS_WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbzU98kLv2PvZ8p6Ua5EuGf7sfUYKVxO-pju6U0Jl9NPQMBdmlipyNAsb5vXkLAQguqfrQ/exec';
 
-        // Inisialisasi Peta (Default ke wilayah Jawa Tengah)
+
+        // ==========================================
+        // INISIALISASI PETA
+        // ==========================================
         const map = L.map('map').setView([-7.5, 110.3], 9);
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
             attribution: '© OpenStreetMap contributors'
         }).addTo(map);
 
         let routeLayer;
+        let markersLayer = L.layerGroup().addTo(map);
 
-        // Ambil Data SPKLU/SPLU secara dinamis dari GAS saat web dibuka
+        // ==========================================
+        // FUNGSI MEMUAT SPKLU DARI GOOGLE SHEETS
+        // ==========================================
         async function loadSpkluMarkers() {
             try {
+                // Jika URL GAS belum diisi, lewati fungsi ini agar tidak error
+                if (GAS_WEBAPP_URL.includes('MASUKKAN_URL')) return;
+
                 const response = await fetch(GAS_WEBAPP_URL);
                 const locations = await response.json();
                 
                 locations.forEach(loc => {
                     L.marker([loc.lat, loc.lng])
-                     .addTo(map)
+                     .addTo(markersLayer)
                      .bindPopup(`<b>${loc.nama}</b><br>Tipe: ${loc.tipe}<br>Daya: ${loc.daya}`);
                 });
             } catch (error) {
                 console.error("Gagal memuat data lokasi SPKLU dari Google Sheets:", error);
             }
         }
+        
+        // Panggil fungsi memuat SPKLU saat web pertama kali dibuka
         loadSpkluMarkers();
 
-        // Fungsi Utama Hitung Rute via OpenRouteService API
+        // ==========================================
+        // FUNGSI GEOCODING (Ubah Teks -> Koordinat)
+        // ==========================================
+        async function getCoordinates(placeName) {
+            const url = `https://api.openrouteservice.org/geocode/search?api_key=${ORS_API_KEY}&text=${encodeURIComponent(placeName)}&boundary.country=ID`;
+            
+            const response = await fetch(url);
+            const data = await response.json();
+            
+            if (data.features && data.features.length > 0) {
+                // ORS mengembalikan format [Lng, Lat]
+                return data.features[0].geometry.coordinates; 
+            } else {
+                throw new Error(`Lokasi "${placeName}" tidak ditemukan. Coba nama yang lebih spesifik.`);
+            }
+        }
+
+        // ==========================================
+        // FUNGSI UTAMA (Hitung Rute & Baterai)
+        // ==========================================
         async function calculateRoute() {
-            const start = document.getElementById('startCoord').value.split(',').map(Number);
-            const end = document.getElementById('endCoord').value.split(',').map(Number);
+            const startText = document.getElementById('startLocation').value;
+            const endText = document.getElementById('endLocation').value;
             
             const batCapacity = parseFloat(document.getElementById('batCapacity').value);
             const consumption = parseFloat(document.getElementById('evConsumption').value);
             const startSoc = parseFloat(document.getElementById('startSoc').value);
 
-            const url = `https://api.openrouteservice.org/v2/directions/driving-car?api_key=${ORS_API_KEY}&start=${start[0]},${start[1]}&end=${end[0]},${end[1]}`;
+            if (!startText || !endText) {
+                alert("Harap isi Lokasi Mulai dan Tujuan!");
+                return;
+            }
 
             try {
+                // Indikator Loading
+                document.getElementById('results').style.display = 'block';
+                document.getElementById('resDistance').innerText = "Menghitung...";
+                document.getElementById('resDuration').innerText = "Menghitung...";
+                document.getElementById('resEndSoc').innerText = "...";
+                document.getElementById('warningBox').innerText = "";
+
+                // 1. Geocoding
+                const startCoords = await getCoordinates(startText);
+                const endCoords = await getCoordinates(endText);
+
+                // 2. Request Routing ORS
+                const url = `https://api.openrouteservice.org/v2/directions/driving-car?api_key=${ORS_API_KEY}&start=${startCoords[0]},${startCoords[1]}&end=${endCoords[0]},${endCoords[1]}`;
+                
                 const response = await fetch(url);
                 const data = await response.json();
                 
                 if (!data.features || data.features.length === 0) {
-                    alert("Rute tidak ditemukan!");
-                    return;
+                    throw new Error("Rute jalan tidak ditemukan di antara kedua lokasi tersebut.");
                 }
 
                 const route = data.features[0];
-                const distanceKm = route.properties.summary.distance / 1000; // konversi ke km
-                const durationMin = route.properties.summary.duration / 60; // konversi ke menit
-                const coordinates = route.geometry.coordinates.map(coord => [coord[1], coord[0]]); // ORS pakai [Lng, Lat] dibalik ke [Lat, Lng]
+                const distanceKm = route.properties.summary.distance / 1000;
+                const durationMin = route.properties.summary.duration / 60;
+                // Balik koordinat dari [Lng, Lat] menjadi [Lat, Lng] untuk Leaflet
+                const coordinates = route.geometry.coordinates.map(coord => [coord[1], coord[0]]);
 
                 // Gambar Garis Rute di Peta
                 if (routeLayer) map.removeLayer(routeLayer);
-                routeLayer = L.polyline(coordinates, {color: 'blue', weight: 5}).addTo(map);
-                map.fitBounds(routeLayer.getBounds());
+                routeLayer = L.polyline(coordinates, {color: '#007bff', weight: 6, opacity: 0.8}).addTo(map);
+                map.fitBounds(routeLayer.getBounds(), {padding: [50, 50]});
 
-                // Logika Kalkulasi Baterai (Murni Client Side JavaScript)
-                const totalEnergyNeeded = distanceKm * consumption; // total Wh yang dibutuhkan
-                const initialEnergy = (startSoc / 100) * batCapacity; // energi awal Wh
+                // 3. Kalkulasi Matematika Baterai
+                const totalEnergyNeeded = distanceKm * consumption; 
+                const initialEnergy = (startSoc / 100) * batCapacity; 
                 const remainingEnergy = initialEnergy - totalEnergyNeeded;
                 const endSoc = Math.round((remainingEnergy / batCapacity) * 100);
 
-                // Tampilkan Hasil
-                document.getElementById('results').style.display = 'block';
+                // 4. Tampilkan Hasil
                 document.getElementById('resDistance').innerText = distanceKm.toFixed(1);
                 document.getElementById('resDuration').innerText = `${Math.floor(durationMin / 60)} jam ${Math.round(durationMin % 60)} menit`;
                 
                 const warningBox = document.getElementById('warningBox');
-                warningBox.innerText = "";
 
                 if (endSoc < 0) {
                     document.getElementById('resEndSoc').innerText = "0";
-                    warningBox.innerText = "⚠️ Baterai kritis/habis sebelum sampai tujuan! Silakan singgah di lokasi pengecasan terdekat.";
+                    document.getElementById('resEndSoc').style.color = "red";
+                    warningBox.innerText = "⚠️ Peringatan: Baterai akan habis sebelum sampai tujuan! Cari lokasi pengecasan di tengah rute.";
                 } else {
                     document.getElementById('resEndSoc').innerText = endSoc;
+                    document.getElementById('resEndSoc').style.color = "black";
                     if (endSoc < 20) {
-                        warningBox.innerText = "⚠️ Sisa baterai di bawah target aman (20%). Disarankan melakukan pengisian daya di jalan.";
+                        warningBox.innerText = "⚠️ Sisa baterai di bawah target aman (20%). Disarankan mengisi daya di perjalanan.";
                     }
                 }
 
             } catch (error) {
-                console.error("Gagal mengambil data rute dari ORS:", error);
-                alert("Terjadi kesalahan sistem saat mengambil data rute.");
+                console.error("Gagal memproses rute:", error);
+                alert(error.message || "Terjadi kesalahan sistem saat memproses rute.");
+                document.getElementById('results').style.display = 'none';
             }
         }
     </script>
