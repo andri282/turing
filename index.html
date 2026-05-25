@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EV Route Planner & Battery Estimator</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 0;
+            display: flex;
+            height: 100vh;
+        }
+        #sidebar {
+            width: 350px;
+            background: #f8f9fa;
+            padding: 20px;
+            box-shadow: 2px 0 5px rgba(0,0,0,0.1);
+            box-sizing: border-box;
+            overflow-y: auto;
+            z-index: 1000;
+        }
+        #map {
+            flex-grow: 1;
+            height: 100%;
+        }
+        .form-group {
+            margin-bottom: 15px;
+        }
+        .form-group label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+        .form-group input, .form-group select {
+            width: 100%;
+            padding: 8px;
+            box-sizing: border-box;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+        }
+        button {
+            width: 100%;
+            padding: 10px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 16px;
+        }
+        button:hover {
+            background: #0056b3;
+        }
+        #results {
+            margin-top: 20px;
+            padding: 10px;
+            background: #e9ecef;
+            border-radius: 4px;
+            display: none;
+        }
+        .warning {
+            color: red;
+            font-weight: bold;
+            margin-top: 10px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="sidebar">
+        <h2>EV Route Planner</h2>
+        
+        <div class="form-group">
+            <label>Koordinat Mulai (Lng, Lat)</label>
+            <input type="text" id="startCoord" value="110.82, -7.56" placeholder="Contoh: 110.82, -7.56">
+        </div>
+        
+        <div class="form-group">
+            <label>Koordinat Tujuan (Lng, Lat)</label>
+            <input type="text" id="endCoord" value="109.91, -7.21" placeholder="Contoh: 109.91, -7.21">
+        </div>
+
+        <div class="form-group">
+            <label>Kapasitas Baterai (Wh)</label>
+            <input type="number" id="batCapacity" value="3000" placeholder="Contoh: 3000">
+        </div>
+
+        <div class="form-group">
+            <label>Konsumsi Daya Rata-rata (Wh/km)</label>
+            <input type="number" id="evConsumption" value="45" placeholder="Contoh: 45">
+        </div>
+
+        <div class="form-group">
+            <label>Baterai Awal (%)</label>
+            <input type="number" id="startSoc" value="100" max="100">
+        </div>
+
+        <button onclick="calculateRoute()">Hitung Rute & Baterai</button>
+
+        <div id="results">
+            <h3>Estimasi Perjalanan</h3>
+            <p>Jarak: <span id="resDistance">-</span> km</p>
+            <p>Waktu Tempuh: <span id="resDuration">-</span></p>
+            <p>Sisa Baterai di Tujuan: <span id="resEndSoc">-</span>%</p>
+            <div id="warningBox" class="warning"></div>
+        </div>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // KONTROL KONFIGURASI API (Ganti dengan token & url lo sendiri)
+        const ORS_API_KEY = 'eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjExYzE0OGU5ZGNjNTQ2ZTI4NDE4YjAyYTc1ZjI4ZDc5IiwiaCI6Im11cm11cjY0In0=';
+        const GAS_WEBAPP_URL = 'MASUKKAN_URL_DEPLOYMENT_GOOGLE_APPS_SCRIPT_LO';
+
+        // Inisialisasi Peta (Default ke wilayah Jawa Tengah)
+        const map = L.map('map').setView([-7.5, 110.3], 9);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap contributors'
+        }).addTo(map);
+
+        let routeLayer;
+
+        // Ambil Data SPKLU/SPLU secara dinamis dari GAS saat web dibuka
+        async function loadSpkluMarkers() {
+            try {
+                const response = await fetch(GAS_WEBAPP_URL);
+                const locations = await response.json();
+                
+                locations.forEach(loc => {
+                    L.marker([loc.lat, loc.lng])
+                     .addTo(map)
+                     .bindPopup(`<b>${loc.nama}</b><br>Tipe: ${loc.tipe}<br>Daya: ${loc.daya}`);
+                });
+            } catch (error) {
+                console.error("Gagal memuat data lokasi SPKLU dari Google Sheets:", error);
+            }
+        }
+        loadSpkluMarkers();
+
+        // Fungsi Utama Hitung Rute via OpenRouteService API
+        async function calculateRoute() {
+            const start = document.getElementById('startCoord').value.split(',').map(Number);
+            const end = document.getElementById('endCoord').value.split(',').map(Number);
+            
+            const batCapacity = parseFloat(document.getElementById('batCapacity').value);
+            const consumption = parseFloat(document.getElementById('evConsumption').value);
+            const startSoc = parseFloat(document.getElementById('startSoc').value);
+
+            const url = `https://api.openrouteservice.org/v2/directions/driving-car?api_key=${ORS_API_KEY}&start=${start[0]},${start[1]}&end=${end[0]},${end[1]}`;
+
+            try {
+                const response = await fetch(url);
+                const data = await response.json();
+                
+                if (!data.features || data.features.length === 0) {
+                    alert("Rute tidak ditemukan!");
+                    return;
+                }
+
+                const route = data.features[0];
+                const distanceKm = route.properties.summary.distance / 1000; // konversi ke km
+                const durationMin = route.properties.summary.duration / 60; // konversi ke menit
+                const coordinates = route.geometry.coordinates.map(coord => [coord[1], coord[0]]); // ORS pakai [Lng, Lat] dibalik ke [Lat, Lng]
+
+                // Gambar Garis Rute di Peta
+                if (routeLayer) map.removeLayer(routeLayer);
+                routeLayer = L.polyline(coordinates, {color: 'blue', weight: 5}).addTo(map);
+                map.fitBounds(routeLayer.getBounds());
+
+                // Logika Kalkulasi Baterai (Murni Client Side JavaScript)
+                const totalEnergyNeeded = distanceKm * consumption; // total Wh yang dibutuhkan
+                const initialEnergy = (startSoc / 100) * batCapacity; // energi awal Wh
+                const remainingEnergy = initialEnergy - totalEnergyNeeded;
+                const endSoc = Math.round((remainingEnergy / batCapacity) * 100);
+
+                // Tampilkan Hasil
+                document.getElementById('results').style.display = 'block';
+                document.getElementById('resDistance').innerText = distanceKm.toFixed(1);
+                document.getElementById('resDuration').innerText = `${Math.floor(durationMin / 60)} jam ${Math.round(durationMin % 60)} menit`;
+                
+                const warningBox = document.getElementById('warningBox');
+                warningBox.innerText = "";
+
+                if (endSoc < 0) {
+                    document.getElementById('resEndSoc').innerText = "0";
+                    warningBox.innerText = "⚠️ Baterai kritis/habis sebelum sampai tujuan! Silakan singgah di lokasi pengecasan terdekat.";
+                } else {
+                    document.getElementById('resEndSoc').innerText = endSoc;
+                    if (endSoc < 20) {
+                        warningBox.innerText = "⚠️ Sisa baterai di bawah target aman (20%). Disarankan melakukan pengisian daya di jalan.";
+                    }
+                }
+
+            } catch (error) {
+                console.error("Gagal mengambil data rute dari ORS:", error);
+                alert("Terjadi kesalahan sistem saat mengambil data rute.");
+            }
+        }
+    </script>
+</body>
+</html>
